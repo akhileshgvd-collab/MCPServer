@@ -1,7 +1,6 @@
 """
-Agent 2 – Pulls unprocessed incidents from SQLite, sends them to the
-Anthropic API for root-cause analysis, and writes structured triage
-results back to the database.
+Agent 2 – Reads pending incidents from SQLite, calls the Anthropic API for
+root-cause analysis, and writes structured triage results back.
 
 Run standalone:
     python -m agents.triager
@@ -15,30 +14,27 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
 
 import anthropic
 from pydantic import BaseModel, Field, field_validator
 
 DB_PATH = os.getenv("DB_PATH", "db/incidents.db")
-MODEL = os.getenv("ANTHROPIC_MODEL", "claude-opus-4-7")
-BATCH_SIZE = int(os.getenv("TRIAGE_BATCH_SIZE", "100"))
+MODEL = os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
+BATCH_SIZE = int(os.getenv("TRIAGE_BATCH_SIZE", "50"))
 
-SYSTEM_PROMPT = """You are a senior network reliability engineer specializing in
-BGP/OSPF troubleshooting at hyperscaler scale. Analyze the supplied syslog
-entries and determine the root cause of any BGP session instability.
-
-Return ONLY valid JSON that matches this exact schema — no markdown, no prose:
-{
-  "root_cause": "<concise one-sentence root cause>",
-  "severity": "<critical|high|medium|low>",
-  "affected_devices": ["<hostname>"],
-  "affected_neighbors": ["<IP>"],
-  "recommendation": "<actionable remediation steps>",
-  "confidence": <0.0-1.0>,
-  "technical_details": "<detailed technical analysis>"
-}"""
+SYSTEM_PROMPT = (
+    "You are a network triage agent. Analyze the provided syslog lines and identify "
+    "the root cause of the incident. You must respond with valid JSON only — no prose, "
+    "no markdown fences. Schema: "
+    '{ "affected_interface": "string — the specific interface name, e.g. ge-0/0/1", '
+    '"affected_peer": "string — BGP peer IP if applicable, else null", '
+    '"confidence": "number between 0 and 1", '
+    '"severity": "low | medium | high | critical", '
+    '"root_cause": "string — one sentence, plain English", '
+    '"recommended_action": "string — one sentence, plain English", '
+    '"raw_evidence": ["array of the 3-5 most relevant log lines"] }'
+)
 
 
 # ---------------------------------------------------------------------------
@@ -46,21 +42,27 @@ Return ONLY valid JSON that matches this exact schema — no markdown, no prose:
 # ---------------------------------------------------------------------------
 
 class TriageResult(BaseModel):
-    root_cause: str
-    severity: str
-    affected_devices: list[str]
-    affected_neighbors: list[str]
-    recommendation: str
+    affected_interface: str
+    affected_peer: Optional[str] = None
     confidence: float = Field(ge=0.0, le=1.0)
-    technical_details: str
+    severity: str
+    root_cause: str
+    recommended_action: str
+    raw_evidence: list[str]
 
     @field_validator("severity")
     @classmethod
     def _check_severity(cls, v: str) -> str:
-        allowed = {"critical", "high", "medium", "low"}
+        allowed = {"low", "medium", "high", "critical"}
         if v.lower() not in allowed:
             raise ValueError(f"severity must be one of {allowed}, got {v!r}")
         return v.lower()
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _coerce_confidence(cls, v: Any) -> float:
+        # API sometimes returns confidence as a quoted string
+        return float(v)
 
 
 # ---------------------------------------------------------------------------
@@ -82,9 +84,9 @@ def _get_conn(db_path: str = DB_PATH):
 # Core triage logic
 # ---------------------------------------------------------------------------
 
-def _fetch_unprocessed(conn: sqlite3.Connection, batch_size: int) -> list[dict]:
+def _fetch_pending(conn: sqlite3.Connection, batch_size: int) -> list[dict]:
     rows = conn.execute(
-        "SELECT id, raw_log FROM incidents WHERE triage_id IS NULL ORDER BY received_at LIMIT ?",
+        "SELECT id, raw_log FROM incidents WHERE status = 'pending' ORDER BY ts LIMIT ?",
         (batch_size,),
     ).fetchall()
     return [dict(r) for r in rows]
@@ -94,14 +96,14 @@ def _call_anthropic(log_text: str) -> str:
     client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
     response = client.messages.create(
         model=MODEL,
-        max_tokens=2048,
+        max_tokens=1024,
         system=SYSTEM_PROMPT,
         messages=[
             {
                 "role": "user",
                 "content": (
-                    "Analyze the following syslog entries and return your "
-                    "assessment as the JSON schema described in your instructions.\n\n"
+                    "Analyze these syslog entries and return your assessment "
+                    "as the JSON schema described in your instructions.\n\n"
                     f"```\n{log_text}\n```"
                 ),
             }
@@ -111,49 +113,45 @@ def _call_anthropic(log_text: str) -> str:
 
 
 def _parse_and_validate(raw: str) -> TriageResult:
-    # Strip accidental markdown code fences if the model adds them
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    data: dict[str, Any] = json.loads(raw)
-    return TriageResult(**data)
+    # Strip accidental markdown fences if the model adds them
+    text = raw
+    if text.startswith("```"):
+        parts = text.split("```")
+        text = parts[1] if len(parts) > 1 else parts[0]
+        if text.startswith("json"):
+            text = text[4:]
+    return TriageResult(**json.loads(text.strip()))
 
 
-def _save_triage(
+def _save_results(
     conn: sqlite3.Connection,
     result: TriageResult,
     incident_ids: list[int],
     raw_response: str,
-) -> int:
-    now = datetime.now(timezone.utc).isoformat()
-    cur = conn.execute(
-        """
-        INSERT INTO triage_results
-            (incident_ids, root_cause, severity, affected_devices,
-             affected_neighbors, recommendation, confidence,
-             technical_details, raw_response, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            json.dumps(incident_ids),
-            result.root_cause,
-            result.severity,
-            json.dumps(result.affected_devices),
-            json.dumps(result.affected_neighbors),
-            result.recommendation,
-            result.confidence,
-            result.technical_details,
-            raw_response,
-            now,
-        ),
+) -> None:
+    details = json.dumps(
+        {
+            "incident_ids": incident_ids,
+            "affected_interface": result.affected_interface,
+            "affected_peer": result.affected_peer,
+            "confidence": result.confidence,
+            "severity": result.severity,
+            "root_cause": result.root_cause,
+            "recommended_action": result.recommended_action,
+            "raw_evidence": result.raw_evidence,
+            "raw_response": raw_response,
+        }
     )
-    triage_id = cur.lastrowid
+    # One audit entry covers the whole batch (incident_id=None at batch level)
+    conn.execute(
+        "INSERT INTO audit_log (agent, action, details, incident_id) VALUES (?, ?, ?, NULL)",
+        ("triager", "triage", details),
+    )
+    # Update each incident to triaged
     conn.executemany(
-        "UPDATE incidents SET triage_id = ? WHERE id = ?",
-        [(triage_id, iid) for iid in incident_ids],
+        "UPDATE incidents SET status = 'triaged' WHERE id = ?",
+        [(iid,) for iid in incident_ids],
     )
-    return triage_id
 
 
 # ---------------------------------------------------------------------------
@@ -164,12 +162,8 @@ def run_triage(
     db_path: str = DB_PATH,
     batch_size: int = BATCH_SIZE,
 ) -> dict[str, Any]:
-    """
-    Pull up to *batch_size* unprocessed incidents, triage them, and persist
-    the result.  Returns a summary dict.
-    """
     with _get_conn(db_path) as conn:
-        incidents = _fetch_unprocessed(conn, batch_size)
+        incidents = _fetch_pending(conn, batch_size)
 
         if not incidents:
             return {"status": "no_incidents", "processed": 0}
@@ -180,13 +174,14 @@ def run_triage(
         raw_response = _call_anthropic(log_text)
         result = _parse_and_validate(raw_response)
 
-        triage_id = _save_triage(conn, result, incident_ids, raw_response)
+        _save_results(conn, result, incident_ids, raw_response)
 
     return {
         "status": "ok",
-        "triage_id": triage_id,
         "processed": len(incident_ids),
         "severity": result.severity,
+        "affected_interface": result.affected_interface,
+        "affected_peer": result.affected_peer,
         "root_cause": result.root_cause,
     }
 

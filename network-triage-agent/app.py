@@ -4,12 +4,12 @@ Streamlit dashboard for the Network Incident Triage System.
 Run:
     streamlit run app.py
 
-Features
---------
-* Incidents tab  – live view of raw syslog lines ingested via the webhook
-* Triage tab     – AI root-cause analysis cards with severity badges
-* Patches tab    – generated config patches with human approval gate
-* Pipeline tab   – one-click buttons to run each agent stage
+Tabs
+----
+  📋 Incidents    – raw syslog lines and their lifecycle status
+  🔍 Triage       – AI root-cause analysis from audit_log
+  🩹 Patches      – generated config patches with human approval gate
+  ⚙  Pipeline     – architecture diagram and one-click controls
 """
 
 import json
@@ -18,12 +18,11 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import contextmanager
-from datetime import datetime
 
 import streamlit as st
 
 DB_PATH = os.getenv("DB_PATH", "db/incidents.db")
-COLLECTOR_URL = os.getenv("COLLECTOR_URL", "http://localhost:8000")
+COLLECTOR_URL = os.getenv("COLLECTOR_URL", "http://localhost:8001")
 
 # ---------------------------------------------------------------------------
 # Page config
@@ -51,67 +50,78 @@ def _db():
         conn.close()
 
 
-def _ensure_db():
-    if not os.path.exists(DB_PATH):
+def _db_exists() -> bool:
+    return os.path.exists(DB_PATH)
+
+
+def _ensure_schema():
+    if not _db_exists():
         return
     with _db() as conn:
         conn.executescript(open("db/schema.sql").read())
 
 
-_ensure_db()
+_ensure_schema()
 
 
-def load_incidents(unprocessed_only: bool = False) -> list[dict]:
-    if not os.path.exists(DB_PATH):
+# ---------------------------------------------------------------------------
+# Data loaders
+# ---------------------------------------------------------------------------
+
+def load_status_counts() -> dict:
+    if not _db_exists():
+        return {}
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM incidents GROUP BY status"
+        ).fetchall()
+    return {r["status"]: r["n"] for r in rows}
+
+
+def load_incidents(status_filter: str | None = None) -> list[dict]:
+    if not _db_exists():
         return []
     sql = "SELECT * FROM incidents"
-    if unprocessed_only:
-        sql += " WHERE triage_id IS NULL"
-    sql += " ORDER BY received_at DESC LIMIT 500"
+    params: list = []
+    if status_filter:
+        sql += " WHERE status = ?"
+        params.append(status_filter)
+    sql += " ORDER BY ts DESC LIMIT 500"
     with _db() as conn:
-        return [dict(r) for r in conn.execute(sql).fetchall()]
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
-def load_triage_results() -> list[dict]:
-    if not os.path.exists(DB_PATH):
+def load_audit_log(agent: str | None = None) -> list[dict]:
+    if not _db_exists():
         return []
+    sql = "SELECT * FROM audit_log"
+    params: list = []
+    if agent:
+        sql += " WHERE agent = ?"
+        params.append(agent)
+    sql += " ORDER BY ts DESC LIMIT 200"
     with _db() as conn:
-        return [
-            dict(r)
-            for r in conn.execute(
-                "SELECT * FROM triage_results ORDER BY created_at DESC"
-            ).fetchall()
-        ]
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
 
-def load_patches() -> list[dict]:
-    if not os.path.exists(DB_PATH):
-        return []
+def update_incident_status(incident_ids: list[int], new_status: str, approver: str) -> None:
     with _db() as conn:
-        return [
-            dict(r)
-            for r in conn.execute(
-                """
-                SELECT p.*, t.root_cause, t.severity
-                FROM patches p
-                JOIN triage_results t ON p.triage_id = t.id
-                ORDER BY p.created_at DESC
-                """
-            ).fetchall()
-        ]
-
-
-def update_patch_status(patch_id: int, status: str, approver: str) -> None:
-    now = datetime.utcnow().isoformat()
-    with _db() as conn:
+        conn.executemany(
+            "UPDATE incidents SET status = ? WHERE id = ?",
+            [(new_status, iid) for iid in incident_ids],
+        )
         conn.execute(
-            "UPDATE patches SET status=?, approved_by=?, approved_at=? WHERE id=?",
-            (status, approver, now, patch_id),
+            "INSERT INTO audit_log (agent, action, details, incident_id) VALUES (?, ?, ?, NULL)",
+            (
+                "operator",
+                new_status,  # 'approved' or 'rejected'
+                json.dumps({"incident_ids": incident_ids, "operator": approver}),
+            ),
         )
 
 
 # ---------------------------------------------------------------------------
-# Severity helpers
+# UI helpers
 # ---------------------------------------------------------------------------
 
 SEVERITY_COLOR = {
@@ -123,6 +133,8 @@ SEVERITY_COLOR = {
 
 STATUS_COLOR = {
     "pending":  "#888888",
+    "triaged":  "#1E90FF",
+    "patched":  "#FF8C00",
     "approved": "#00C851",
     "rejected": "#FF4B4B",
 }
@@ -135,6 +147,16 @@ def _badge(label: str, color: str) -> str:
     )
 
 
+def _run(cmd: list[str], spinner_msg: str) -> None:
+    with st.spinner(spinner_msg):
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode == 0:
+        st.success(result.stdout.strip() or "Done")
+    else:
+        st.error(result.stderr.strip() or "Command failed")
+    st.rerun()
+
+
 # ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
@@ -142,67 +164,38 @@ def _badge(label: str, color: str) -> str:
 with st.sidebar:
     st.title("🛰 Network Triage")
     st.markdown("---")
-    st.subheader("Live Stats")
 
-    incidents = load_incidents()
-    triages = load_triage_results()
-    patches = load_patches()
+    counts = load_status_counts()
+    total = sum(counts.values())
 
-    col1, col2 = st.columns(2)
-    col1.metric("Incidents", len(incidents))
-    col2.metric("Triages", len(triages))
-    col3, col4 = st.columns(2)
-    col3.metric("Patches", len(patches))
-    pending_patches = [p for p in patches if p["status"] == "pending"]
-    col4.metric("Pending ✋", len(pending_patches))
+    st.subheader("Incident Status")
+    cols = st.columns(2)
+    cols[0].metric("Total", total)
+    cols[1].metric("Pending ⏳", counts.get("pending", 0))
+    cols2 = st.columns(2)
+    cols2[0].metric("Triaged 🔍", counts.get("triaged", 0))
+    cols2[1].metric("Patched 🩹", counts.get("patched", 0))
+    cols3 = st.columns(2)
+    cols3[0].metric("Approved ✅", counts.get("approved", 0))
+    cols3[1].metric("Rejected ❌", counts.get("rejected", 0))
 
     st.markdown("---")
     st.subheader("Run Pipeline")
-
-    approver_name = st.text_input("Your name (for approvals)", value="noc-engineer")
+    approver = st.text_input("Operator name", value="noc-engineer")
 
     if st.button("▶ Replay Log → Collector", use_container_width=True):
-        with st.spinner("Replaying mock_incident.log..."):
-            result = subprocess.run(
-                [sys.executable, "replay.py", "--delay", "0"],
-                capture_output=True,
-                text=True,
-            )
-        if result.returncode == 0:
-            st.success("Replay complete")
-        else:
-            st.error(f"Replay failed:\n{result.stderr}")
-        st.rerun()
+        _run([sys.executable, "replay.py", "--delay", "0", "--url", COLLECTOR_URL], "Replaying...")
 
     if st.button("🔍 Run Triager", use_container_width=True):
-        with st.spinner("Calling Anthropic API..."):
-            result = subprocess.run(
-                [sys.executable, "-m", "agents.triager"],
-                capture_output=True,
-                text=True,
-            )
-        if result.returncode == 0:
-            st.success(result.stdout.strip() or "Triager complete")
-        else:
-            st.error(f"Triager failed:\n{result.stderr}")
-        st.rerun()
+        _run([sys.executable, "-m", "agents.triager"], "Calling Anthropic API...")
 
     if st.button("🩹 Generate Patches", use_container_width=True):
-        with st.spinner("Generating config patches..."):
-            result = subprocess.run(
-                [sys.executable, "-m", "agents.patch_generator"],
-                capture_output=True,
-                text=True,
-            )
-        if result.returncode == 0:
-            st.success(result.stdout.strip() or "Patches generated")
-        else:
-            st.error(f"Patch generator failed:\n{result.stderr}")
-        st.rerun()
+        _run([sys.executable, "-m", "agents.patch_generator"], "Generating patches...")
 
     st.markdown("---")
     if st.button("🔄 Refresh Dashboard", use_container_width=True):
         st.rerun()
+
 
 # ---------------------------------------------------------------------------
 # Main tabs
@@ -216,143 +209,141 @@ tab_incidents, tab_triage, tab_patches, tab_pipeline = st.tabs(
 with tab_incidents:
     st.header("Ingested Syslog Lines")
 
-    show_unprocessed = st.checkbox("Show unprocessed only")
-    incidents = load_incidents(unprocessed_only=show_unprocessed)
+    filter_options = ["all", "pending", "triaged", "patched", "approved", "rejected"]
+    selected = st.selectbox("Filter by status", filter_options)
+    incidents = load_incidents(None if selected == "all" else selected)
 
     if not incidents:
-        st.info("No incidents yet. Click **Replay Log → Collector** in the sidebar.")
+        st.info("No incidents yet. Click **▶ Replay Log → Collector** in the sidebar.")
     else:
         st.caption(f"{len(incidents)} incident(s) shown")
-        # Render as a table
-        table_data = [
+        table = [
             {
-                "ID": r["id"],
-                "Received At": r["received_at"][:19].replace("T", " "),
-                "Source": r["source"],
-                "Triaged": "✅" if r["triage_id"] else "⏳",
-                "Log Line": r["raw_log"][:120] + ("…" if len(r["raw_log"]) > 120 else ""),
+                "ID":       r["id"],
+                "Time":     (r["ts"] or "")[:19].replace("T", " "),
+                "Status":   r["status"],
+                "Log Line": r["raw_log"][:130] + ("…" if len(r["raw_log"]) > 130 else ""),
             }
             for r in incidents
         ]
-        st.dataframe(table_data, use_container_width=True, height=500)
+        st.dataframe(table, use_container_width=True, height=500)
 
 # ── Triage ──────────────────────────────────────────────────────────────────
 with tab_triage:
     st.header("AI Root-Cause Analysis")
 
-    triages = load_triage_results()
-    if not triages:
-        st.info("No triage results yet. Click **Run Triager** in the sidebar.")
+    entries = load_audit_log(agent="triager")
+    if not entries:
+        st.info("No triage results yet. Click **🔍 Run Triager** in the sidebar.")
     else:
-        for t in triages:
-            sev = t["severity"]
+        for entry in entries:
+            try:
+                d = json.loads(entry["details"] or "{}")
+            except Exception:
+                d = {}
+
+            sev = d.get("severity", "unknown")
             color = SEVERITY_COLOR.get(sev, "#888")
-            badge_html = _badge(sev, color)
-            with st.expander(
-                f"Triage #{t['id']} — {t['root_cause'][:80]}",
-                expanded=(t == triages[0]),
-            ):
-                st.markdown(badge_html, unsafe_allow_html=True)
-                st.markdown(f"**Created:** {t['created_at'][:19].replace('T', ' ')} UTC")
+            header = f"Triage — {d.get('root_cause', 'N/A')[:80]}"
+
+            with st.expander(header, expanded=(entry == entries[0])):
+                st.markdown(_badge(sev, color), unsafe_allow_html=True)
+                st.markdown(f"**Time:** {(entry['ts'] or '')[:19]} UTC")
 
                 c1, c2 = st.columns(2)
                 with c1:
                     st.subheader("Root Cause")
-                    st.write(t["root_cause"])
-                    st.subheader("Recommendation")
-                    st.write(t["recommendation"])
+                    st.write(d.get("root_cause", "N/A"))
+                    st.subheader("Recommended Action")
+                    st.write(d.get("recommended_action", "N/A"))
                 with c2:
-                    st.subheader("Affected Devices")
-                    devices = json.loads(t["affected_devices"])
-                    for d in devices:
-                        st.code(d)
-                    st.subheader("Affected Neighbors")
-                    neighbors = json.loads(t["affected_neighbors"])
-                    for n in neighbors:
-                        st.code(n)
-
-                st.subheader("Technical Details")
-                st.write(t["technical_details"])
+                    st.subheader("Affected Interface")
+                    st.code(d.get("affected_interface", "unknown"))
+                    st.subheader("Affected BGP Peer")
+                    st.code(d.get("affected_peer") or "N/A")
 
                 st.subheader("Confidence")
-                st.progress(float(t["confidence"]))
-                st.caption(f"{float(t['confidence']):.0%}")
+                conf = float(d.get("confidence", 0))
+                st.progress(conf)
+                st.caption(f"{conf:.0%}")
 
-                st.subheader("Incident IDs included")
-                st.json(json.loads(t["incident_ids"]))
+                st.subheader("Key Evidence Lines")
+                for line in d.get("raw_evidence", []):
+                    st.code(line, language="text")
+
+                st.subheader("Incident IDs in this batch")
+                st.json(d.get("incident_ids", []))
 
 # ── Patches ─────────────────────────────────────────────────────────────────
 with tab_patches:
     st.header("Config Patches — Human Approval Gate")
     st.warning(
         "⚠️ Patches are **never applied automatically**. "
-        "Review carefully before approving."
+        "Review the diff carefully before approving."
     )
 
-    patches = load_patches()
-    if not patches:
-        st.info("No patches yet. Click **Generate Patches** in the sidebar.")
+    patch_entries = load_audit_log(agent="patch_generator")
+    if not patch_entries:
+        st.info("No patches yet. Click **🩹 Generate Patches** in the sidebar.")
     else:
-        for p in patches:
-            status = p["status"]
-            sev_color = SEVERITY_COLOR.get(p.get("severity", ""), "#888")
-            sta_color = STATUS_COLOR.get(status, "#888")
+        for entry in patch_entries:
+            try:
+                d = json.loads(entry["details"] or "{}")
+            except Exception:
+                d = {}
 
-            header = (
-                f"Patch #{p['id']} — {p['root_cause'][:60] if p.get('root_cause') else 'N/A'}"
-            )
-            with st.expander(header, expanded=(status == "pending")):
-                col_sev, col_sta = st.columns([1, 1])
-                with col_sev:
-                    st.markdown(
-                        _badge(p.get("severity", "?"), sev_color),
-                        unsafe_allow_html=True,
-                    )
-                with col_sta:
-                    st.markdown(_badge(status, sta_color), unsafe_allow_html=True)
+            incident_ids: list[int] = d.get("incident_ids", [])
 
-                st.markdown(f"**Created:** {p['created_at'][:19].replace('T', ' ')} UTC")
-                if p.get("patch_file"):
-                    st.markdown(f"**File:** `{p['patch_file']}`")
+            # Derive current patch status from the incidents it covers
+            patch_status = "patched"
+            if incident_ids and _db_exists():
+                with _db() as conn:
+                    placeholders = ",".join("?" * len(incident_ids))
+                    statuses = [
+                        r[0]
+                        for r in conn.execute(
+                            f"SELECT DISTINCT status FROM incidents WHERE id IN ({placeholders})",
+                            incident_ids,
+                        ).fetchall()
+                    ]
+                if "approved" in statuses:
+                    patch_status = "approved"
+                elif "rejected" in statuses:
+                    patch_status = "rejected"
+
+            sta_color = STATUS_COLOR.get(patch_status, "#888")
+            iface = d.get("affected_interface", "?")
+            peer = d.get("affected_peer") or "?"
+            header = f"Patch — {iface} / peer {peer}"
+
+            with st.expander(header, expanded=(patch_status == "patched")):
+                st.markdown(_badge(patch_status, sta_color), unsafe_allow_html=True)
+                st.markdown(f"**Generated:** {(entry['ts'] or '')[:19]} UTC")
+                if d.get("patch_file"):
+                    st.markdown(f"**File:** `{d['patch_file']}`")
 
                 st.subheader("Patch Content")
-                st.code(p["patch_content"], language="diff")
+                st.code(d.get("patch_content", "(no content)"), language="diff")
 
-                if status == "pending":
+                if patch_status == "patched":
                     st.subheader("✋ Human Approval Required")
-                    col_approve, col_reject, _ = st.columns([1, 1, 3])
-                    with col_approve:
-                        if st.button(
-                            "✅ Approve",
-                            key=f"approve_{p['id']}",
-                            use_container_width=True,
-                        ):
-                            update_patch_status(p["id"], "approved", approver_name)
-                            st.success(f"Approved by {approver_name}")
+                    col_a, col_r, _ = st.columns([1, 1, 3])
+                    with col_a:
+                        if st.button("✅ Approve", key=f"approve_{entry['id']}", use_container_width=True):
+                            update_incident_status(incident_ids, "approved", approver)
+                            st.success(f"Approved by {approver}")
                             st.rerun()
-                    with col_reject:
-                        if st.button(
-                            "❌ Reject",
-                            key=f"reject_{p['id']}",
-                            use_container_width=True,
-                        ):
-                            update_patch_status(p["id"], "rejected", approver_name)
-                            st.error(f"Rejected by {approver_name}")
+                    with col_r:
+                        if st.button("❌ Reject", key=f"reject_{entry['id']}", use_container_width=True):
+                            update_incident_status(incident_ids, "rejected", approver)
+                            st.error(f"Rejected by {approver}")
                             st.rerun()
-                elif status == "approved":
-                    st.success(
-                        f"✅ Approved by **{p.get('approved_by', '?')}** "
-                        f"at {(p.get('approved_at') or '')[:19].replace('T', ' ')} UTC"
-                    )
-                    st.info(
-                        "This patch is ready to apply via your change-management process. "
-                        "The system will never push it automatically."
-                    )
-                elif status == "rejected":
-                    st.error(
-                        f"❌ Rejected by **{p.get('approved_by', '?')}** "
-                        f"at {(p.get('approved_at') or '')[:19].replace('T', ' ')} UTC"
-                    )
+                elif patch_status == "approved":
+                    st.success(f"✅ Approved — ready for your change-management workflow (never auto-applied)")
+                elif patch_status == "rejected":
+                    st.error("❌ Rejected — no action taken")
+
+                st.caption(f"Incident IDs: {incident_ids}")
 
 # ── Pipeline ─────────────────────────────────────────────────────────────────
 with tab_pipeline:
@@ -363,57 +354,72 @@ with tab_pipeline:
         ```
         data/mock_incident.log
                │
-               ▼  (replay.py)
-        ┌─────────────────────┐
-        │  Agent 1: Collector  │  FastAPI webhook + SQLite writer
-        │  POST /webhook       │  → db/incidents.db
-        └─────────────────────┘
+               ▼  replay.py  (--url http://localhost:8001)
+        ┌──────────────────────┐
+        │ Agent 1: Collector    │  POST /ingest → incidents(status=pending) + audit_log
+        │ FastAPI  port 8001    │
+        └──────────────────────┘
                │
-               ▼  (agents/triager.py)
-        ┌─────────────────────┐
-        │  Agent 2: Triager   │  Anthropic claude-opus-4-7
-        │  Root-cause analysis │  → triage_results table
-        └─────────────────────┘
+               ▼  agents/triager.py
+        ┌──────────────────────┐
+        │ Agent 2: Triager      │  claude-haiku-4-5-20251001
+        │ batch ≤ 50 lines      │  → audit_log(agent=triager) + status=triaged
+        └──────────────────────┘
                │
-               ▼  (agents/patch_generator.py)
-        ┌─────────────────────┐
-        │  Agent 3: Patcher   │  Config patch generation
-        │  Vendor-neutral diff │  → staging/*.patch  (never auto-applied)
-        └─────────────────────┘
+               ▼  agents/patch_generator.py
+        ┌──────────────────────┐
+        │ Agent 3: Patcher      │  claude-haiku-4-5-20251001
+        │ vendor-neutral diff   │  → staging/*.patch + audit_log + status=patched
+        └──────────────────────┘
                │
-               ▼  (this dashboard)
-        ┌─────────────────────┐
-        │  Human Approval Gate │  Approve / Reject in Streamlit
-        └─────────────────────┘
+               ▼  app.py  (this dashboard)
+        ┌──────────────────────┐
+        │ Human Approval Gate   │  Approve → status=approved
+        │ Streamlit dashboard   │  Reject  → status=rejected
+        └──────────────────────┘
                │
-               ▼  (mcp_server/server.py)
-        ┌─────────────────────┐
-        │  MCP Server          │  read_config (open)
-        │  HMAC-signed writes  │  write_config (token required)
-        └─────────────────────┘
+               ▼  mcp_server/server.py
+        ┌──────────────────────┐
+        │ MCP Server            │  read_config  (open)
+        │ stdio transport       │  write_config (HMAC-SHA256 signed token)
+        └──────────────────────┘
         ```
         """
     )
 
-    st.subheader("MCP Server Token Management")
-    if st.button("Generate Write Token"):
+    st.subheader("Generate MCP Write Token")
+    if st.button("Generate Token"):
         result = subprocess.run(
             [sys.executable, "mcp_server/server.py", "gen-token"],
-            capture_output=True,
-            text=True,
+            capture_output=True, text=True,
         )
-        if result.returncode == 0:
-            st.code(result.stdout.strip())
-        else:
-            st.error(result.stderr)
+        st.code(result.stdout.strip() if result.returncode == 0 else result.stderr)
+
+    st.subheader("Full Audit Log")
+    all_audit = load_audit_log()
+    if all_audit:
+        st.dataframe(
+            [
+                {
+                    "ID":    r["id"],
+                    "Time":  (r["ts"] or "")[:19],
+                    "Agent": r["agent"],
+                    "Action": r["action"],
+                    "incident_id": r["incident_id"],
+                    "Details (preview)": (r["details"] or "")[:80],
+                }
+                for r in all_audit
+            ],
+            use_container_width=True,
+        )
 
     st.subheader("Environment")
     st.json(
         {
-            "DB_PATH": DB_PATH,
-            "COLLECTOR_URL": COLLECTOR_URL,
-            "STAGING_DIR": os.getenv("STAGING_DIR", "staging"),
-            "ANTHROPIC_MODEL": os.getenv("ANTHROPIC_MODEL", "claude-opus-4-7"),
-            "ANTHROPIC_API_KEY": "***" if os.getenv("ANTHROPIC_API_KEY") else "NOT SET",
+            "DB_PATH":          DB_PATH,
+            "COLLECTOR_URL":    COLLECTOR_URL,
+            "STAGING_DIR":      os.getenv("STAGING_DIR", "staging"),
+            "ANTHROPIC_MODEL":  os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
+            "ANTHROPIC_API_KEY": "***" if os.getenv("ANTHROPIC_API_KEY") else "NOT SET ⚠️",
         }
     )

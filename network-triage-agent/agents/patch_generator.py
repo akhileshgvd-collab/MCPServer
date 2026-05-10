@@ -1,10 +1,10 @@
 """
-Agent 3 – Reads triage results that have no associated patch yet, generates a
-vendor-neutral config patch, writes it to staging/, and records the patch in
-the database.
+Agent 3 – Reads the latest triage result from audit_log, generates a
+vendor-neutral config patch, writes it to staging/, and records everything
+back in audit_log.  Incident status advances from 'triaged' → 'patched'.
 
-The patch is never applied automatically — it waits for human approval in the
-Streamlit dashboard.
+Patches are NEVER applied automatically — they wait for operator approval
+in the Streamlit dashboard.
 
 Run standalone:
     python -m agents.patch_generator
@@ -26,21 +26,19 @@ import anthropic
 
 DB_PATH = os.getenv("DB_PATH", "db/incidents.db")
 STAGING_DIR = os.getenv("STAGING_DIR", "staging")
-MODEL = os.getenv("ANTHROPIC_MODEL", "claude-opus-4-7")
+MODEL = os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
 
 PATCH_SYSTEM_PROMPT = """You are a senior network engineer writing vendor-neutral
-router configuration patches.  You will receive a triage report and must produce
-a configuration patch that addresses the identified root cause.
+router configuration patches. Produce a configuration patch that addresses the
+identified root cause.
 
 Requirements:
-- Use a unified diff / patch format with clear section headers.
+- Use unified diff / patch format with clear section headers.
 - Include commented variants for Cisco IOS, Juniper JunOS, and Arista EOS.
-- Never include passwords or secrets.
 - Every changed line must have a comment explaining why.
 - Add a RISK section at the top listing potential side-effects.
-- The patch must be self-contained and safe to review offline.
-
-Return ONLY the patch text — no introductory prose."""
+- Never include passwords or secrets.
+- Return ONLY the patch text — no introductory prose."""
 
 
 # ---------------------------------------------------------------------------
@@ -59,27 +57,44 @@ def _get_conn(db_path: str = DB_PATH):
 
 
 # ---------------------------------------------------------------------------
-# Core generation logic
+# Core patch generation logic
 # ---------------------------------------------------------------------------
 
-def _fetch_untriaged_triage(conn: sqlite3.Connection) -> list[dict]:
-    rows = conn.execute(
-        "SELECT * FROM triage_results WHERE patch_id IS NULL ORDER BY created_at"
-    ).fetchall()
-    return [dict(r) for r in rows]
+def _fetch_latest_triage(conn: sqlite3.Connection) -> dict | None:
+    """Return the most recent triage audit entry that has un-patched incidents."""
+    row = conn.execute(
+        """
+        SELECT details FROM audit_log
+        WHERE agent = 'triager' AND action = 'triage'
+        ORDER BY ts DESC LIMIT 1
+        """
+    ).fetchone()
+    if row is None:
+        return None
+    return json.loads(row["details"])
+
+
+def _has_triaged_incidents(conn: sqlite3.Connection, incident_ids: list[int]) -> bool:
+    placeholders = ",".join("?" * len(incident_ids))
+    row = conn.execute(
+        f"SELECT COUNT(*) FROM incidents WHERE id IN ({placeholders}) AND status = 'triaged'",
+        incident_ids,
+    ).fetchone()
+    return (row[0] if row else 0) > 0
 
 
 def _build_prompt(triage: dict) -> str:
     return (
         "Triage Report\n"
         "=============\n"
-        f"Root Cause    : {triage['root_cause']}\n"
-        f"Severity      : {triage['severity']}\n"
-        f"Affected Devices: {triage['affected_devices']}\n"
-        f"Affected Neighbors: {triage['affected_neighbors']}\n"
-        f"Recommendation: {triage['recommendation']}\n"
-        f"Technical Details:\n{triage['technical_details']}\n\n"
-        "Generate a vendor-neutral configuration patch to remediate this incident."
+        f"Affected Interface : {triage.get('affected_interface', 'unknown')}\n"
+        f"Affected BGP Peer  : {triage.get('affected_peer', 'N/A')}\n"
+        f"Severity           : {triage.get('severity', 'unknown')}\n"
+        f"Root Cause         : {triage.get('root_cause', '')}\n"
+        f"Recommended Action : {triage.get('recommended_action', '')}\n"
+        f"Key Evidence:\n"
+        + "\n".join(f"  - {line}" for line in triage.get("raw_evidence", []))
+        + "\n\nGenerate a vendor-neutral configuration patch to remediate this incident."
     )
 
 
@@ -94,60 +109,52 @@ def _call_anthropic(prompt: str) -> str:
     return response.content[0].text.strip()
 
 
-def _write_patch_file(patch_content: str, triage_id: int, staging_dir: str) -> str:
+def _write_patch_file(patch_content: str, staging_dir: str) -> str:
     Path(staging_dir).mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    filename = f"patch_triage{triage_id}_{ts}.patch"
+    filename = f"patch_{ts}.patch"
     filepath = os.path.join(staging_dir, filename)
     with open(filepath, "w") as f:
         f.write(patch_content)
     return filepath
 
 
-def _save_patch(
-    conn: sqlite3.Connection,
-    triage_id: int,
-    patch_content: str,
-    patch_file: str,
-) -> int:
-    now = datetime.now(timezone.utc).isoformat()
-    cur = conn.execute(
-        """
-        INSERT INTO patches (triage_id, patch_content, patch_file, status, created_at)
-        VALUES (?, ?, ?, 'pending', ?)
-        """,
-        (triage_id, patch_content, patch_file, now),
-    )
-    patch_id = cur.lastrowid
-    conn.execute(
-        "UPDATE triage_results SET patch_id = ? WHERE id = ?",
-        (patch_id, triage_id),
-    )
-    return patch_id
-
-
 # ---------------------------------------------------------------------------
-# Approval helpers (called from Streamlit dashboard)
+# Approval helpers (called from the Streamlit dashboard)
 # ---------------------------------------------------------------------------
 
-def approve_patch(patch_id: int, approved_by: str, db_path: str = DB_PATH) -> dict:
-    now = datetime.now(timezone.utc).isoformat()
+def approve_patch(incident_ids: list[int], approver: str, db_path: str = DB_PATH) -> dict:
     with _get_conn(db_path) as conn:
-        conn.execute(
-            "UPDATE patches SET status='approved', approved_by=?, approved_at=? WHERE id=?",
-            (approved_by, now, patch_id),
+        conn.executemany(
+            "UPDATE incidents SET status = 'approved' WHERE id = ?",
+            [(iid,) for iid in incident_ids],
         )
-    return {"patch_id": patch_id, "status": "approved", "approved_by": approved_by}
+        conn.execute(
+            "INSERT INTO audit_log (agent, action, details, incident_id) VALUES (?, ?, ?, NULL)",
+            (
+                "operator",
+                "approve",
+                json.dumps({"incident_ids": incident_ids, "approved_by": approver}),
+            ),
+        )
+    return {"status": "approved", "incident_ids": incident_ids, "approved_by": approver}
 
 
-def reject_patch(patch_id: int, approved_by: str, db_path: str = DB_PATH) -> dict:
-    now = datetime.now(timezone.utc).isoformat()
+def reject_patch(incident_ids: list[int], approver: str, db_path: str = DB_PATH) -> dict:
     with _get_conn(db_path) as conn:
-        conn.execute(
-            "UPDATE patches SET status='rejected', approved_by=?, approved_at=? WHERE id=?",
-            (approved_by, now, patch_id),
+        conn.executemany(
+            "UPDATE incidents SET status = 'rejected' WHERE id = ?",
+            [(iid,) for iid in incident_ids],
         )
-    return {"patch_id": patch_id, "status": "rejected", "approved_by": approved_by}
+        conn.execute(
+            "INSERT INTO audit_log (agent, action, details, incident_id) VALUES (?, ?, ?, NULL)",
+            (
+                "operator",
+                "reject",
+                json.dumps({"incident_ids": incident_ids, "rejected_by": approver}),
+            ),
+        )
+    return {"status": "rejected", "incident_ids": incident_ids, "rejected_by": approver}
 
 
 # ---------------------------------------------------------------------------
@@ -158,29 +165,47 @@ def run_patch_generator(
     db_path: str = DB_PATH,
     staging_dir: str = STAGING_DIR,
 ) -> dict[str, Any]:
-    """
-    For each triage result without a patch, generate and stage a config patch.
-    Returns a summary dict.
-    """
     with _get_conn(db_path) as conn:
-        pending = _fetch_untriaged_triage(conn)
-
-        if not pending:
+        triage = _fetch_latest_triage(conn)
+        if triage is None:
             return {"status": "no_triage_results", "generated": 0}
 
-        generated = []
-        for triage in pending:
-            prompt = _build_prompt(triage)
-            patch_content = _call_anthropic(prompt)
-            patch_file = _write_patch_file(patch_content, triage["id"], staging_dir)
-            patch_id = _save_patch(conn, triage["id"], patch_content, patch_file)
-            generated.append({"patch_id": patch_id, "file": patch_file})
+        incident_ids = triage.get("incident_ids", [])
+        if not _has_triaged_incidents(conn, incident_ids):
+            return {"status": "no_triaged_incidents", "generated": 0}
 
-    return {"status": "ok", "generated": len(generated), "patches": generated}
+        prompt = _build_prompt(triage)
+        patch_content = _call_anthropic(prompt)
+        patch_file = _write_patch_file(patch_content, staging_dir)
+
+        details = json.dumps(
+            {
+                "incident_ids": incident_ids,
+                "patch_file": patch_file,
+                "patch_content": patch_content,
+                "affected_interface": triage.get("affected_interface"),
+                "affected_peer": triage.get("affected_peer"),
+            }
+        )
+        conn.execute(
+            "INSERT INTO audit_log (agent, action, details, incident_id) VALUES (?, ?, ?, NULL)",
+            ("patch_generator", "generate", details),
+        )
+        conn.executemany(
+            "UPDATE incidents SET status = 'patched' WHERE id = ?",
+            [(iid,) for iid in incident_ids],
+        )
+
+    return {
+        "status": "ok",
+        "generated": 1,
+        "patch_file": patch_file,
+        "incident_ids": incident_ids,
+    }
 
 
 if __name__ == "__main__":
     import sys
     summary = run_patch_generator()
     print(json.dumps(summary, indent=2))
-    sys.exit(0 if summary["status"] in ("ok", "no_triage_results") else 1)
+    sys.exit(0 if summary["status"] in ("ok", "no_triage_results", "no_triaged_incidents") else 1)

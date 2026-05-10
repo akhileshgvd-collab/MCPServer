@@ -1,14 +1,19 @@
 """
-Agent 1 – FastAPI webhook that ingests syslog lines and persists them to SQLite.
+Agent 1 – FastAPI webhook that ingests syslog lines into SQLite.
+
+Endpoints
+---------
+  POST /ingest   {"log_line": "...", "source": "..."}  → persists to incidents + audit_log
+  GET  /status   returns counts by status field
+  GET  /health   liveness probe
 
 Run:
-    uvicorn agents.collector:app --port 8000 --reload
+    uvicorn agents.collector:app --port 8001 --reload
 """
 
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel
@@ -16,7 +21,7 @@ from pydantic import BaseModel
 DB_PATH = os.getenv("DB_PATH", "db/incidents.db")
 SCHEMA_PATH = os.getenv("SCHEMA_PATH", "db/schema.sql")
 
-app = FastAPI(title="Network Incident Collector", version="1.0.0")
+app = FastAPI(title="Network Incident Collector", version="2.0.0")
 
 
 # ---------------------------------------------------------------------------
@@ -24,6 +29,7 @@ app = FastAPI(title="Network Incident Collector", version="1.0.0")
 # ---------------------------------------------------------------------------
 
 def _init_db(db_path: str = DB_PATH) -> None:
+    os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
     with open(SCHEMA_PATH) as f:
         schema = f.read()
     conn = sqlite3.connect(db_path)
@@ -49,7 +55,6 @@ def _get_conn(db_path: str = DB_PATH):
 
 @app.on_event("startup")
 async def startup():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     _init_db()
 
 
@@ -57,8 +62,8 @@ async def startup():
 # Models
 # ---------------------------------------------------------------------------
 
-class LogEntry(BaseModel):
-    raw: str
+class IngestRequest(BaseModel):
+    log_line: str
     source: str = "webhook"
 
 
@@ -71,30 +76,62 @@ class IngestResponse(BaseModel):
 # Endpoints
 # ---------------------------------------------------------------------------
 
-@app.post("/webhook", response_model=IngestResponse, status_code=201)
-def ingest_log(entry: LogEntry):
-    if not entry.raw.strip():
-        raise HTTPException(status_code=422, detail="Empty log line rejected")
-    now = datetime.now(timezone.utc).isoformat()
+@app.post("/ingest", response_model=IngestResponse, status_code=201)
+def ingest(body: IngestRequest):
+    if not body.log_line.strip():
+        raise HTTPException(status_code=422, detail="Empty log_line rejected")
+
     with _get_conn() as conn:
         cur = conn.execute(
-            "INSERT INTO incidents (raw_log, source, received_at) VALUES (?, ?, ?)",
-            (entry.raw.strip(), entry.source, now),
+            "INSERT INTO incidents (raw_log, status) VALUES (?, 'pending')",
+            (body.log_line.strip(),),
         )
-        return IngestResponse(id=cur.lastrowid, status="received")
+        incident_id = cur.lastrowid
+
+        conn.execute(
+            "INSERT INTO audit_log (agent, action, details, incident_id) VALUES (?, ?, ?, ?)",
+            (
+                "collector",
+                "ingest",
+                f'{{"source": "{body.source}"}}',
+                incident_id,
+            ),
+        )
+
+    return IngestResponse(id=incident_id, status="pending")
+
+
+@app.get("/status")
+def status():
+    with _get_conn() as conn:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS count FROM incidents GROUP BY status"
+        ).fetchall()
+    counts = {r["status"]: r["count"] for r in rows}
+    return {
+        "pending":  counts.get("pending", 0),
+        "triaged":  counts.get("triaged", 0),
+        "patched":  counts.get("patched", 0),
+        "approved": counts.get("approved", 0),
+        "rejected": counts.get("rejected", 0),
+        "total":    sum(counts.values()),
+    }
 
 
 @app.get("/incidents")
 def list_incidents(
+    status_filter: str = Query(default=None, alias="status"),
     limit: int = Query(default=200, ge=1, le=1000),
-    unprocessed_only: bool = Query(default=False),
 ):
     sql = "SELECT * FROM incidents"
-    if unprocessed_only:
-        sql += " WHERE triage_id IS NULL"
-    sql += " ORDER BY received_at DESC LIMIT ?"
+    params: list = []
+    if status_filter:
+        sql += " WHERE status = ?"
+        params.append(status_filter)
+    sql += " ORDER BY ts DESC LIMIT ?"
+    params.append(limit)
     with _get_conn() as conn:
-        rows = conn.execute(sql, (limit,)).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -115,17 +152,19 @@ def health():
 
 
 # ---------------------------------------------------------------------------
-# Internal helper used by tests and other agents
+# Internal helper for direct inserts (used by tests / replay without HTTP)
 # ---------------------------------------------------------------------------
 
-def insert_log(raw: str, source: str = "direct", db_path: str = DB_PATH) -> int:
-    """Insert a raw log line and return the new incident id."""
-    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+def insert_log(log_line: str, source: str = "direct", db_path: str = DB_PATH) -> int:
     _init_db(db_path)
-    now = datetime.now(timezone.utc).isoformat()
     with _get_conn(db_path) as conn:
         cur = conn.execute(
-            "INSERT INTO incidents (raw_log, source, received_at) VALUES (?, ?, ?)",
-            (raw.strip(), source, now),
+            "INSERT INTO incidents (raw_log, status) VALUES (?, 'pending')",
+            (log_line.strip(),),
         )
-        return cur.lastrowid
+        incident_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO audit_log (agent, action, details, incident_id) VALUES (?, ?, ?, ?)",
+            ("collector", "ingest", f'{{"source": "{source}"}}', incident_id),
+        )
+    return incident_id
